@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
@@ -14,6 +15,7 @@ Metric = Literal["api_requests", "compute_ms", "egress_bytes", "emails_sent", "s
 MAX_BATCH = 1000
 LATE_WINDOW = timedelta(days=30)  # events older than this are rejected; their month may already be invoiced
 CLOCK_SKEW = timedelta(minutes=5)
+KEY_CACHE_SECONDS = 60
 
 
 @asynccontextmanager
@@ -24,7 +26,7 @@ async def lifespan(app: FastAPI):
         max_size=int(os.environ.get("POOL_SIZE", "10")),
         server_settings={"timezone": "UTC"},
     )
-    app.state.tenants = {}  # sha256(api key) -> tenant id
+    app.state.tenants = {}  # sha256(api key) -> (tenant id, cached until)
     # ponytail: partitions are made at startup, two months ahead; a service that runs
     # longer than that without a restart needs a daily job (pg_cron) to call this.
     now = datetime.now(UTC)
@@ -45,13 +47,16 @@ async def tenant_id(request: Request) -> int:
         raise HTTPException(401, "missing bearer API key")
     digest = hashlib.sha256(key.encode()).digest()
     cache = request.app.state.tenants
-    if digest not in cache:
-        # ponytail: positive results are cached per process with no expiry; revoking a key needs a restart.
+    hit = cache.get(digest)
+    if hit is None or hit[1] < time.monotonic():
+        # Known keys are cached per process for KEY_CACHE_SECONDS: a revoked key (row deleted)
+        # stops working within that time, and most requests skip the lookup.
         tid = await request.app.state.pool.fetchval("SELECT id FROM tenants WHERE api_key_hash = $1", digest)
         if tid is None:
+            cache.pop(digest, None)
             raise HTTPException(401, "unknown API key")
-        cache[digest] = tid
-    return cache[digest]
+        hit = cache[digest] = (tid, time.monotonic() + KEY_CACHE_SECONDS)
+    return hit[0]
 
 
 Tenant = Annotated[int, Depends(tenant_id)]
