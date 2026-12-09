@@ -1,0 +1,86 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: usage
+    # Sized for a laptop Docker VM with 8 GB and 8 CPUs.
+    command: >
+      postgres
+      -c shared_preload_libraries=pg_stat_statements
+      -c max_connections=200
+      -c shared_buffers=1GB
+      -c effective_cache_size=4GB
+      -c work_mem=16MB
+      -c maintenance_work_mem=512MB
+      -c max_parallel_maintenance_workers=4
+      -c max_wal_size=4GB
+      -c checkpoint_timeout=15min
+      -c random_page_cost=1.1
+    shm_size: 1g
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d usage"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The API on :8000. 4 worker processes, each with its own pool of POOL_SIZE connections.
+  api:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --no-access-log
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/usage
+      POOL_SIZE: 10
+    ports:
+      - "${PORT:-8000}:8000"
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # docker compose run --rm seed   (50M events by default; SEED_EVENTS=... to change)
+  seed:
+    build: .
+    profiles: [seed]
+    command: python seed.py
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/usage
+      SEED_EVENTS: ${SEED_EVENTS:-50000000}
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # docker compose run --rm test
+  test:
+    build: .
+    profiles: [test]
+    command: python -m pytest -q
+    environment:
+      ADMIN_DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/usage_test
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # docker compose run --rm load   (needs the seed; LOAD_DURATION=... to change)
+  load:
+    image: grafana/k6:1.4.0
+    profiles: [load]
+    command: run /scripts/load.js
+    environment:
+      BASE_URL: http://api:8000
+      DURATION: ${LOAD_DURATION:-60s}
+    volumes:
+      - ./loadtest:/scripts:ro
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  pgdata:
