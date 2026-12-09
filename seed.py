@@ -30,7 +30,7 @@ WITH ins AS (
     INSERT INTO events (tenant_id, occurred_at, event_id, metric, quantity)
     SELECT
         1 + floor($3::int * power(r_tenant, 4))::int,
-        $1 + make_interval(secs => 43200 * r_time),           -- two uniforms summed: peak at noon
+        $1::timestamptz + make_interval(secs => 43200 * r_time),           -- two uniforms summed: peak at noon
         gen_random_uuid(),
         m,
         CASE m
