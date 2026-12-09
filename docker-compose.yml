@@ -71,12 +71,15 @@ services:
 
   # docker compose run --rm load   (needs the seed; LOAD_DURATION=... to change)
   load:
-    image: grafana/k6:1.4.0
+    image: grafana/k6:2.4.0
     profiles: [load]
     command: run /scripts/load.js
     environment:
       BASE_URL: http://api:8000
       DURATION: ${LOAD_DURATION:-60s}
+      WRITE_RPS: ${WRITE_RPS:-200}
+      BATCH: ${BATCH:-100}
+      READ_RPS: ${READ_RPS:-300}
     volumes:
       - ./loadtest:/scripts:ro
     depends_on:
