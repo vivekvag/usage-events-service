@@ -15,7 +15,7 @@ services:
       -c work_mem=16MB
       -c maintenance_work_mem=512MB
       -c max_parallel_maintenance_workers=4
-      -c max_wal_size=4GB
+      -c max_wal_size=2GB
       -c checkpoint_timeout=15min
       -c random_page_cost=1.1
     shm_size: 1g
