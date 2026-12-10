@@ -25,7 +25,7 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d usage"]
+      test: ["CMD-SHELL", "pg_isready -h localhost -U postgres -d usage"]
       interval: 2s
       timeout: 3s
       retries: 30
