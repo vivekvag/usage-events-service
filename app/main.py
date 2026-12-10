@@ -73,7 +73,10 @@ class Event(BaseModel):
     def in_window(cls, ts: datetime) -> datetime:
         now = datetime.now(UTC)
         if not now - LATE_WINDOW <= ts <= now + CLOCK_SKEW:
-            raise ValueError("timestamp must be within the last 30 days and not in the future")
+            raise ValueError(
+                f"timestamp must be within the last {LATE_WINDOW.days} days"
+                f" and at most {CLOCK_SKEW.seconds // 60} minutes in the future"
+            )
         return ts
 
 
