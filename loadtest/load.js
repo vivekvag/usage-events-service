@@ -19,21 +19,22 @@ const rate = (r) => ({
   preAllocatedVUs: Math.max(20, r), maxVUs: Math.max(200, r * 4),
 });
 
-const scenarios = {
-  ingest: { ...rate(WRITE_RPS), exec: 'ingest' },
-  usage_30d_by_day: { ...rate(Math.ceil(READ_RPS * 0.5)), exec: 'usageByDay' },
-  usage_24h_by_hour: { ...rate(Math.ceil(READ_RPS * 0.3)), exec: 'usageByHour' },
-  events_page: { ...rate(Math.ceil(READ_RPS * 0.2)), exec: 'eventsPage' },
+// name: [requests/s, exec function, p99 target in ms]. A rate of 0 drops the scenario,
+// so WRITE_RPS=0 gives a reads-only run and READ_RPS=0 a writes-only one.
+const plan = {
+  ingest: [WRITE_RPS, 'ingest', 500],
+  usage_30d_by_day: [Math.ceil(READ_RPS * 0.5), 'usageByDay', 200],
+  usage_24h_by_hour: [Math.ceil(READ_RPS * 0.3), 'usageByHour', 200],
+  events_page: [Math.ceil(READ_RPS * 0.2), 'eventsPage', 200],
 };
+const active = Object.entries(plan).filter(([, [r]]) => r > 0);
+const scenarios = Object.fromEntries(active.map(([s, [r, exec]]) => [s, { ...rate(r), exec }]));
 
 export const options = {
   scenarios,
   thresholds: {
     http_req_failed: ['rate<0.001'],
-    'http_req_duration{scenario:ingest}': ['p(99)<500'],
-    'http_req_duration{scenario:usage_30d_by_day}': ['p(99)<200'],
-    'http_req_duration{scenario:usage_24h_by_hour}': ['p(99)<200'],
-    'http_req_duration{scenario:events_page}': ['p(99)<200'],
+    ...Object.fromEntries(active.map(([s, [, , p99]]) => [`http_req_duration{scenario:${s}}`, [`p(99)<${p99}`]])),
   },
   summaryTrendStats: ['med', 'p(95)', 'p(99)', 'max'],
 };
