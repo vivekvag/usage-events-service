@@ -1,138 +1,154 @@
 # Usage events service
 
-Records usage events for a multi-tenant SaaS product and lets each tenant query its own usage.
-Python 3.13, FastAPI, asyncpg, PostgreSQL 17.
+Records usage events for a multi-tenant SaaS product and lets each tenant query its own usage. Python 3.13, FastAPI, asyncpg, PostgreSQL 17.
 
-## Run it
-
-Needs Docker with about 8 GB RAM and 15 GB free disk for the full seed.
+## Run (needs Docker with 8 GB RAM, and 15 GB free disk for the full seed)
 
 ```sh
-docker compose up -d --build --wait     # Postgres + API on http://localhost:8000
-docker compose run --rm seed            # 50M events, ~4 min (SEED_EVENTS=1000000 for a quick one)
-docker compose run --rm test            # 13 tests against a real Postgres
-docker compose run --rm load            # k6: 60 s of mixed writes and reads (needs the seed)
-WRITE_RPS=0 READ_RPS=500 docker compose run --rm load   # reads only; any rate of 0 drops that scenario
+docker compose up -d --build --wait   # Postgres and the API on :8000
+docker compose run --rm seed          # 50M events in about 4 min; SEED_EVENTS=1000000 for a quick run
+docker compose run --rm test          # 13 tests against a real Postgres
+docker compose run --rm load          # k6, 60 s of mixed writes and reads; needs the seed
+docker compose down -v                # stop and wipe the database
 ```
 
-Start over: `docker compose down -v`. Tenant N's API key is `sk_test_N` (N = 1..1000).
+Ports taken? Set `PORT` or `POSTGRES_PORT` before `up`. The load test reads `WRITE_RPS`, `READ_RPS`, `BATCH` and `LOAD_DURATION`. A rate of 0 drops that scenario, so `WRITE_RPS=0 READ_RPS=500` runs reads only.
+
+Run the seed before sending events by hand. It stops if `events` already has rows.
+
+## Verify
+
+Tenant N's API key is `sk_test_N`, for N from 1 to 1000.
 
 ```sh
-curl -s localhost:8000/v1/usage?granularity=day -H 'authorization: Bearer sk_test_1'
+H='authorization: Bearer sk_test_7'
+BODY='{"events":[{"id":"'$(uuidgen)'","metric":"emails_sent","quantity":5,"timestamp":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}]}'
+curl -s -X POST localhost:8000/v1/events -H "$H" -H 'content-type: application/json' -d "$BODY"
 ```
+
+1. The POST returns `{"inserted":1,"duplicates":0}`. Send it again and it returns `{"inserted":0,"duplicates":1}`.
+2. `curl -s "localhost:8000/v1/usage?granularity=hour&metric=emails_sent&start=$(date -u +%Y-%m-%dT%H:00:00Z)" -H "$H"` shows quantity 5 and 1 event, so the retry was not counted.
+3. `curl -s "localhost:8000/v1/events?limit=1&metric=emails_sent" -H "$H"` returns the event first, with a `next_cursor` for the next page.
+4. The same call with `sk_test_8` does not return it.
+5. No key or an unknown key returns 401. An unknown metric, a negative quantity or a timestamp without a timezone returns 422.
+
+## Assumptions
+
+- The API key alone identifies the tenant. The database stores only its SHA-256 hash.
+- Metrics are a fixed list: `api_requests`, `compute_ms`, `egress_bytes`, `emails_sent`, `storage_gb_hours`. Adding one takes `ALTER TYPE metric ADD VALUE` and the same name in `app/main.py`.
+- Quantities are whole numbers from 0 to 10^12.
+- The API rejects events older than 30 days, because their month may already be invoiced, and events more than 5 minutes in the future.
+- A client retries with the same event id and timestamp.
+- Usage buckets are UTC hours or UTC days.
+- No tenant admin API, UI or cloud deployment, since the brief does not ask for them.
+
+## Key design decisions
+
+- **Hourly totals written with the events.** One SQL statement inserts the batch and adds only the rows it really inserted to `usage_hourly`. Usage queries read that table and never touch the 50M-row `events` table. A retry adds nothing, and the totals cannot drift from the events.
+- **Idempotency in the primary key.** The key is `(tenant_id, occurred_at, event_id)`, with `ON CONFLICT DO NOTHING`. The same index serves the events read path, so each insert updates only one index. Postgres requires the partition column in every unique key on a partitioned table, so the timestamp is part of the key. A client that restamps a retry would be counted twice. Deduplicating on the id alone needs a separate table of seen ids.
+- **Monthly partitions.** Retention drops a whole month with `DROP TABLE`. Postgres skips partitions outside a query's time range.
+- **Keyset paging.** The cursor is the last `(timestamp, id)` returned, so a page 60 days back costs 3.1 ms against 0.9 ms for page 1.
+- **No deadlocks.** Both inserts sort their rows, so concurrent batches lock shared rows in the same order. A test sends overlapping batches at once and checks that each event counts once.
+- **API key cache.** Each worker caches a key for 60 s. A deleted key stops working within 60 s.
+- **Postgres only.** There is no queue or cache. The 10× section says where that stops working.
+- **Seed inside Postgres.** `generate_series` builds one UTC day per statement on 6 workers, and the seed builds the primary key once at the end. Tenant sizes are skewed: tenant 1 has 17.8% of events and the smallest has 14,155. Traffic peaks at midday UTC.
 
 ## API
 
-All endpoints take `Authorization: Bearer <api key>`. The tenant comes only from the key, never from the path or body, so one tenant cannot ask for another tenant's data.
+Every endpoint takes `Authorization: Bearer <api key>`. The tenant comes from the key, never from the path or body.
 
-| Endpoint | What it does |
-|---|---|
-| `POST /v1/events` | Up to 1000 events per batch: `{id, metric, quantity, timestamp}`. Returns `{inserted, duplicates}`. A retried event (same id and timestamp) is skipped, not counted twice. |
-| `GET /v1/usage` | Totals per metric, bucketed by `hour` or `day` (UTC). Optional `start`, `end` (max 366 days), `metric`. Default: last 30 days by day. |
-| `GET /v1/events` | Raw events, newest first, for audits and invoice disputes. `limit` up to 1000, `next_cursor` for the next page. |
-| `GET /health` | Database reachable. |
+| Method | Path | Returns |
+|---|---|---|
+| POST | `/v1/events` | Up to 1000 events `{id, metric, quantity, timestamp}`. Returns `{inserted, duplicates}`. |
+| GET | `/v1/usage` | Totals per metric by `hour` or `day`. Optional `start`, `end` (366 days at most) and `metric`. Default is the last 30 days by day. |
+| GET | `/v1/events` | Raw events, newest first, for audits and invoice disputes. `limit` up to 1000, `cursor` from `next_cursor`. |
+| GET | `/health` | 200 when the database answers. |
 
-Events must be within the last 30 days and at most 5 minutes in the future. Metrics are a fixed list: `api_requests`, `compute_ms`, `egress_bytes`, `emails_sent`, `storage_gb_hours`.
-
-## Key decisions
-
-1. **Two tables: raw events and hourly totals, written in one statement.** Usage queries read `usage_hourly`, never the 50M-row `events` table. One `INSERT ... RETURNING` feeds the totals, so totals only count events that were really inserted. A retry adds nothing, and the two tables cannot drift apart.
-2. **Idempotency through the primary key.** `PRIMARY KEY (tenant_id, occurred_at, event_id)` plus `ON CONFLICT DO NOTHING`. The same index serves the raw-events read path, so there is no second index to maintain on every insert. The key includes the timestamp because Postgres requires the partition column in every unique key on a partitioned table. So a retry must resend the same timestamp; a client that restamps at send time would be counted twice. Deduplicating on id alone would need a separate table of seen ids.
-3. **Events partitioned by month.** Old months are dropped whole (`DROP TABLE`) instead of deleted row by row. Queries only touch the months in their range: a 30-day page skipped 2 of 5 partitions in the plan below.
-4. **Keyset paging, not OFFSET.** The cursor is the last `(timestamp, id)` returned. Page 1 and a page 60 days back cost the same (0.9 ms and 3.1 ms below).
-5. **Sorted inserts, so no deadlocks.** Both inserts sort their rows, so two batches that touch the same rows lock them in the same order. A test fires overlapping batches at the same time and checks that every event is counted once.
-6. **API keys stored as SHA-256 only, cached per process for 60 s.** Most requests skip the key lookup. A deleted key stops working within 60 s.
-7. **Postgres only, no queue or cache.** The brief asks for PostgreSQL, and at the measured load it is enough. The 10× section says where that stops being true.
-8. **Seed generated inside Postgres.** `generate_series` makes one UTC day per statement on 6 parallel workers. The primary key is dropped during the load and rebuilt once at the end. Tenant sizes are skewed (tenant 1 has 17.8% of all events, the smallest has 14,155), traffic peaks at midday, and each metric has its own quantity range.
+`/v1/usage` rounds `start` and `end` down to the hour, and the response states the range it covers. A bad body returns 422, a bad cursor 400, and a missing or unknown key 401.
 
 ## How I know it's fast
 
-Measured on an Apple M2 laptop, with the Docker VM at 8 CPUs and 8 GB RAM. Postgres and the API (4 uvicorn workers, 10 connections each) run on the same VM as the k6 load generator.
+All numbers come from an Apple M2 laptop. The Docker VM has 8 CPUs and 8 GB RAM, shared by Postgres, the API (4 uvicorn workers with 10 connections each) and k6.
 
-### Seed: 50,000,000 events, 1,000 tenants, 90 days
+### Seed: 50M events, 1,000 tenants, 90 days
 
 | Step | Time |
 |---|---|
-| Insert 50M events + hourly totals | 104 s (~480k events/s) |
-| Build primary key | 79 s |
+| Insert events and hourly totals | 104 s, about 480k events/s |
+| Build the primary key | 79 s |
 | VACUUM ANALYZE | 30 s |
-| **Total** | **213 s** |
+| Total | 213 s |
 
-Checked after the seed with `count(*)`: exactly 50,000,000 events. The sum of `usage_hourly` matches the raw events exactly, both event count and quantity, for all 1,000 tenants. After a 60 s load run that added 1.2M events, they still matched exactly.
+`count(*)` returns exactly 50,000,000. The `usage_hourly` sums match `events` for every tenant, in both event count and quantity. They still matched after a load run added 1.2M events. `events` takes 3.18 GiB plus 2.31 GiB of index, and `usage_hourly` has 7.1M rows in 0.95 GiB.
 
-Size: `events` 3.18 GiB table + 2.31 GiB index. `usage_hourly` 7.1M rows, 0.50 GiB + 0.45 GiB index.
+### Mixed load
 
-### Load: k6, fixed arrival rate, 60 s, on top of the 50M seed
+k6 sends at a fixed rate whatever the response time, so slow responses cannot slow the sender down. Each batch has 100 events. Tenants follow the seed's skew, so tenant 1 gets about 18% of the traffic. Latencies are p50 / p99 in ms.
 
-k6 sends requests at a fixed rate whatever the response time, so slow responses do not hide by slowing the sender. Writes use batches of 100 events. Tenants are picked with the same skew as the seed, so tenant 1 gets about 18% of the traffic.
-
-| Load | Requests/s | Events stored/s | ingest p50 / p95 / p99 (ms) | 30-day usage p50 / p95 / p99 | events page p50 / p95 / p99 | Errors |
+| Load | Served/s | Events stored/s | Ingest | 30-day usage | Events page | Errors |
 |---|---|---|---|---|---|---|
-| **1×** (200 batches/s + 300 reads/s), run A | 500 | 19,999 | 4.3 / 12.1 / 112 | 5.6 / 10.3 / 124 | 2.0 / 5.4 / 81 | 0 |
-| 1×, run B (fresh clone and seed) | 500 | 19,997 | 5.1 / 49.5 / 299 | 5.6 / 17.5 / 274 | 2.1 / 10.3 / 228 | 0 |
-| 1×, run C | 500 | ~20,000 | 5.5 / 126 / 317 | 6.5 / 100 / 259 | 2.7 / 89 / 242 | 0 |
-| 1×, run D | 500 | ~20,000 | 5.0 / 170 / 496 | 6.2 / 137 / 390 | 2.7 / 113 / 377 | 0 |
-| 2×, run 1 | 1,000 | 39,998 | 12.2 / 439 / 803 | 9.4 / 383 / 670 | 4.7 / 372 / 675 | 0 |
-| 2×, run 2 (45 s) | 1,000 | ~40,000 | 7.0 / 54 / 143 | not captured | 3.8 / 32 / 97 | 0 |
-| 4× (45 s) | 733 of 2,000 offered | 29,024 of 80,000 offered | 6,928 / 24,864 / 35,396 | not captured | 6,749 / 25,100 / 38,065 | 0 |
+| 1×: 200 batches/s and 300 reads/s, 4 runs | 500 | 20,000 | 4 to 6 / 112 to 496 | 6 to 7 / 124 to 390 | 2 to 3 / 81 to 377 | 0 |
+| 2×, 2 runs | 1,000 | 40,000 | 7 to 12 / 143 to 803 | 9 / 670 (1 run) | 4 to 5 / 97 to 675 | 0 |
+| 4×, 1 run | 733 of 2,000 | 29,024 of 80,000 | 6,928 / 35,396 | not captured | 6,749 / 38,065 | 0 |
 
-At 1×, the median stays at 2 to 7 ms with 0 errors in all 4 runs, but the p99 targets in `loadtest/load.js` (500 ms for writes, 200 ms for reads) passed in only 1 of 4 runs. Reads ran at p99 228 to 390 ms in the other 3. During those runs, autovacuum scanned the 8.6M-row current-month partition (triggered by the inserts), 2 checkpoints took 3.5 to 4.9 s to flush, and the laptop's security agents used about 1.5 of its 8 cores. I did not separate how much each one contributes. So read 1× as: the median holds, and the p99 is limited by this shared laptop. 2× sits at the edge: one run passed and one did not. Run 1 stalled for about 4 s around the 30 s mark, and in-flight requests jumped from under 10 to 473. I did not pin down the cause of that stall. 4× falls over.
+The median holds up to 2×, and 4× falls over. The p99 targets in `loadtest/load.js` are 500 ms for writes and 200 ms for reads. They passed in 1 of 4 runs at 1×. During the failing runs, autovacuum scanned the 8.6M-row current partition, 2 checkpoints took 3.5 and 4.9 s to flush, and security agents on the laptop used about 1.5 cores. I did not measure how much each one contributed. One 2× run stalled for about 4 s, and I did not find the cause.
 
-### Reads only: k6, 30 s per step, no writes
+### Reads only
 
-Same read mix as above: 50% 30-day usage by day, 30% 24-hour usage by hour, 20% events page.
+The read mix is 50% 30-day usage, 30% 24-hour usage and 20% events page, for 30 s per step.
 
-| Reads/s offered | Served/s | 30-day usage p50 / p95 / p99 (ms) | 24 h usage p99 | events page p99 | Errors |
-|---|---|---|---|---|---|
-| 500 | 500 | 4.6 / 23 / 84 | 50 | 59 | 0 |
-| 750 | 743 | 8.6 / 383 / 858 | 864 | 783 | 0 |
-| 1,000 | 460 | 140 / 14,579 / 20,348 | 21,428 | 19,757 | 0 |
+| Reads/s offered | Served/s | 30-day usage p50 / p95 / p99 (ms) | Events page p99 | Errors |
+|---|---|---|---|---|
+| 500 | 500 | 4.6 / 23 / 84 | 59 | 0 |
+| 750 | 743 | 8.6 / 383 / 858 | 783 | 0 |
+| 1,000 | 460 | 140 / 14,579 / 20,348 | 19,757 | 0 |
 
-Read capacity on this laptop is between 500 and 750 reads/s. The usage query takes 93% of database time: at 500 reads/s it used about 1 core (2.5 ms per call), and at 750 about 3.5 cores (5.9 ms per call). The events page costs 0.14 ms per call. A 30-day view for a big tenant reads about 3,500 hourly rows that sit on about 3,500 different pages, because rows from all tenants are written hour by hour, side by side. During these runs, the laptop's load average was 21 to 39 on 8 cores, and k6 itself used 190 to 360% CPU on the same VM. So the absolute numbers are pessimistic. Which query dominates should not change on a quieter machine, since it is measured inside Postgres.
+Read capacity here is 500 to 750 reads/s. The usage query takes 93% of database time, at 2.5 ms per call at 500 reads/s and 5.9 ms at 750. The events page costs 0.14 ms. A 30-day view for a big tenant reads about 3,500 hourly rows from about 3,500 pages, because the API writes every tenant's rows hour by hour, side by side. The laptop's load average was 21 to 39 during these runs, and k6 used 2 to 3.5 cores of the same VM, so a quieter machine would serve more.
 
-### Query plans for the biggest tenant (tenant 1, 8.9M events)
+### Query plans for tenant 1 (8.9M events)
 
 | Query | Plan | Time |
 |---|---|---|
 | 30 days of usage by day | Index scan on `usage_hourly`, 3,514 rows | 25.8 ms |
-| Newest 100 events | Backward index scan, 2 of 5 partitions skipped | 0.9 ms |
-| 100 events, 60 days back via cursor | Index-only scan | 3.1 ms |
+| Newest 100 events | Backward index scan, 2 of 5 partitions pruned | 0.9 ms |
+| 100 events from 60 days back | Index-only scan | 3.1 ms |
 
-A usage query reads at most hours × metrics rows (720 × 5 for 30 days). That number does not grow with event volume.
+A usage query reads at most hours times metrics rows, 3,600 for 30 days. That number does not grow with event volume.
 
 ## What breaks first at 10×
 
-### 10× traffic (200k events/s): writes break first, at about 2×
+### Writes, at about 2×
 
-While the 2× and 4× runs ran, I sampled `pg_stat_activity` every 0.5 s to see what active connections were waiting on:
+I sampled `pg_stat_activity` every 0.5 s during the 2× and 4× runs. Each sample counts what the active connections were waiting on.
 
-| Wait | 2× samples | 4× samples |
+| Wait | 2× | 4× |
 |---|---|---|
-| Waiting for a row lock (`Lock:transactionid`) | 42 | **344** |
+| Row lock (`Lock:transactionid`) | 42 | 344 |
 | Running on CPU | 190 | 320 |
-| Waiting to write WAL (`LWLock:WALWrite`) | 111 | 294 |
-| Waiting for WAL fsync (`IO:WalSync`) | 45 | 49 |
+| WAL write (`LWLock:WALWrite`) | 111 | 294 |
+| WAL fsync (`IO:WalSync`) | 45 | 49 |
 
-1. **Hot counter rows.** Every batch from one tenant in the same hour updates the same `usage_hourly` rows, one per metric. Each update holds the row lock until its commit is flushed to disk. So one big tenant's writes take turns, one after another, however many connections are open. At 4× that tenant sends about 140 batches/s into the same 4 to 8 rows (4 metrics, current and previous hour), and row-lock waits become the largest wait. CPU was not the limit: Postgres used 247% and the API 169% of 800% at 2×.
-2. **WAL, the write-ahead log.** Every batch is its own commit, with its own WAL flush to disk. During the seed and load runs, all 10 checkpoints were triggered by WAL volume (the 2 GB cap) and none by the 15-minute timer (`pg_stat_checkpointer`: 10 requested, 0 timed).
+1. Hot counter rows. All batches from one tenant in the same hour update the same `usage_hourly` rows, and each holds its row lock until the commit reaches disk. At 4×, tenant 1 sends about 140 batches/s into the same 4 to 8 rows, so they run one at a time. CPU was not the limit: at 2×, Postgres used 2.5 cores and the API 1.7 of 8.
+2. WAL. Every batch is its own commit with its own flush. WAL volume triggered all 10 checkpoints, and the 15-minute timer triggered none.
 
 Fixes, in the order I would try them:
 
-- Spread each counter over 8 rows (a `slot` column: batch hash mod 8) and sum the slots on read. That gives 8× fewer lock collisions for 8× more rows read. Or stop updating counters on ingest: append events only, and roll up the totals every few seconds in a background job.
-- Put a queue (Kafka or SQS) in front of ingest. The API returns 202 at once, and a few writers load large batches with `COPY`, giving fewer, bigger commits.
-- Give the database a faster disk for WAL, and raise `max_wal_size` so checkpoints follow the timer.
+- Spread each counter over 8 rows with a `slot` column, and sum the slots on read. Or append events only, and roll up totals every few seconds in a background job.
+- Put a queue such as Kafka in front of ingest. The API returns 202, and a few writers load large batches with `COPY`, so there are fewer and bigger commits.
+- Move WAL to a faster disk and raise `max_wal_size`, so the timer triggers checkpoints instead.
 
-### 10× data (500M events)
+### Reads, at 500 to 750/s
 
-- Disk first: about 55 GB of events (32 GiB table + 23 GiB index), plus `usage_hourly`. Monthly partitions keep each index scan small. Retention becomes dropping old month partitions.
-- Reads hold up as data grows: usage queries read `usage_hourly`, whose size per query does not depend on event count, and event pages use the index on recent partitions. 10× read traffic is a different story: reads top out at 500 to 750/s here, so it needs the daily rollup below, a short per-tenant cache, or read replicas.
-- After that: read replicas for the usage endpoints, then split tenants across databases by `tenant_id` (for example with Citus) when one primary cannot take the writes.
+Ten times today's 300 reads/s is past this laptop's limit. A `usage_daily` table would let a 30-day view read 30 rows per metric instead of 720. A short per-tenant cache and read replicas come next.
+
+### Data, at 500M events
+
+Disk runs out first: about 55 GB for `events`. Usage queries do not slow down, because they read `usage_hourly`, and event pages read only recent partitions. Past one machine, split tenants across databases by `tenant_id`, for example with Citus.
 
 ## With more time
 
-- The counter fix above (slots or background rollup), measured against the same k6 runs.
-- A `usage_daily` table next to `usage_hourly`, so a 30-day view reads 30 rows per metric instead of 720. That is 24× fewer rows for the query that takes 93% of read time.
-- A daily job (pg_cron) that creates future partitions. Today the service creates them at startup, 2 months ahead.
-- Per-tenant rate limits, so one tenant cannot use up the shared connection pool.
-- Run the load generator on a separate machine. Here it shares the 8 CPUs with Postgres and the API.
-- Find the cause of the 4 s stall in the first 2× run.
+- Build the counter fix and the `usage_daily` table, and rerun the same k6 runs.
+- Create future partitions in a daily job such as pg_cron. Today the API creates them at startup, 2 months ahead.
+- Add per-tenant rate limits, so one tenant cannot use up the connection pool.
+- Run k6 on a separate machine.
+- Find the cause of the 4 s stall at 2×.
